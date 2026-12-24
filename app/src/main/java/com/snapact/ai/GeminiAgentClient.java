@@ -1,6 +1,7 @@
 package com.snapact.ai;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Matrix;
@@ -26,7 +27,7 @@ import java.util.Date;
 import java.util.Locale;
 
 public class GeminiAgentClient {
-    private static final String BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models/";
+    private static final String BASE_URL = "[https://generativelanguage.googleapis.com/v1beta/models/](https://generativelanguage.googleapis.com/v1beta/models/)";
     private static final String PRIMARY_MODEL = "gemini-2.5-flash";
     private static final String FALLBACK_MODEL = "gemini-2.5-flash-lite";
 
@@ -44,11 +45,37 @@ public class GeminiAgentClient {
         }
     }
 
+    public static String getActiveProxyUrl(Context ctx) {
+        SharedPreferences p = AppStorage.prefs(ctx);
+        String customProxy = p.getString("proxy_url", "").trim();
+        if (!customProxy.isEmpty()) return customProxy;
+        String builtIn = BuildConfig.DEFAULT_PROXY_URL != null ? BuildConfig.DEFAULT_PROXY_URL.trim() : "";
+        return builtIn;
+    }
+
+    public static String getCustomApiKey(Context ctx) {
+        return AppStorage.prefs(ctx).getString("gemini_api_key", "").replaceAll("\\s+", "");
+    }
+
+    public static boolean isAiReady(Context ctx) {
+        return !getActiveProxyUrl(ctx).isEmpty() || !getCustomApiKey(ctx).isEmpty();
+    }
+
+    public static String getConnectionStatusLabel(Context ctx) {
+        String proxy = getActiveProxyUrl(ctx);
+        if (!proxy.isEmpty()) {
+            return "Đã kết nối Máy chủ Proxy (Dùng ngay không cần nhập Key)";
+        }
+        if (!getCustomApiKey(ctx).isEmpty()) {
+            return "Đang dùng API Key dự phòng";
+        }
+        return "Chưa gắn link Proxy — kiểm tra lại cấu hình";
+    }
+
     public static JSONObject analyzeImageWithBase64(Context ctx, String base64Image) {
         try {
-            String apiKey = AppStorage.prefs(ctx).getString("gemini_api_key", "").replaceAll("\\s+", "");
-            if (apiKey.isEmpty()) {
-                return errorJson("Chưa có Gemini API Key. Hãy vào Tab Cài đặt để dán khóa miễn phí từ Google AI Studio.");
+            if (!isAiReady(ctx)) {
+                return errorJson("Ứng dụng chưa được gắn link Máy chủ Proxy. Hãy kiểm tra Secret SNAPACT_PROXY_URL trên GitHub.");
             }
             if (base64Image == null || base64Image.isEmpty()) {
                 return errorJson("Không thể đọc được ảnh vừa chụp. Vui lòng thử lại.");
@@ -86,7 +113,7 @@ public class GeminiAgentClient {
                     + "  \"contact_name\": \"\", \"contact_phone\": \"\", \"contact_email\": \"\"\n"
                     + "}";
 
-            ApiCallResult res = callGeminiWithFallback(apiKey, prompt, base64Image, true);
+            ApiCallResult res = executeAiRequest(ctx, prompt, base64Image, true);
             if (!res.ok) {
                 return errorJson(res.errorMessage);
             }
@@ -123,37 +150,150 @@ public class GeminiAgentClient {
 
     public static String runDeepUtilityWithBase64(Context ctx, String base64Image, String userTaskPrompt) {
         try {
-            String apiKey = AppStorage.prefs(ctx).getString("gemini_api_key", "").replaceAll("\\s+", "");
-            if (apiKey.isEmpty()) return "Thiếu Gemini API Key trong phần Cài đặt.";
+            if (!isAiReady(ctx)) return "Chưa cấu hình Máy chủ Proxy hoặc API Key trong phần Cài đặt.";
             if (base64Image == null || base64Image.isEmpty()) return "Không có dữ liệu ảnh để phân tích sâu.";
 
-            ApiCallResult res = callGeminiWithFallback(apiKey, userTaskPrompt, base64Image, false);
+            ApiCallResult res = executeAiRequest(ctx, userTaskPrompt, base64Image, false);
             return res.ok ? res.text : res.errorMessage;
         } catch (Exception e) {
             return "Lỗi xử lý tiện ích: " + e.getMessage();
         }
     }
 
-    private static ApiCallResult callGeminiWithFallback(String apiKey, String prompt, String base64Img, boolean forceJson) {
-        ApiCallResult first = callGeminiApi(PRIMARY_MODEL, apiKey, prompt, base64Img, forceJson, true);
-        if (first.ok) return first;
+    private static ApiCallResult executeAiRequest(Context ctx, String prompt, String base64Img, boolean forceJson) {
+        String proxyUrl = getActiveProxyUrl(ctx);
+        if (!proxyUrl.isEmpty()) {
+            return callBackendProxy(proxyUrl, prompt, base64Img, forceJson);
+        }
+        String apiKey = getCustomApiKey(ctx);
+        return callDirectGeminiWithFallback(apiKey, prompt, base64Img, forceJson);
+    }
 
-        // Nếu cấu hình thinkingConfig bị từ chối (400), thử gọi lại không kèm thinkingConfig
+    private static ApiCallResult callBackendProxy(String proxyUrl, String prompt, String base64Img, boolean forceJson) {
+        HttpURLConnection conn = null;
+        try {
+            JSONObject payload = new JSONObject()
+                    .put("appToken", BuildConfig.APP_TOKEN)
+                    .put("prompt", prompt)
+                    .put("imageBase64", base64Img)
+                    .put("forceJson", forceJson);
+
+            URL url = new URL(proxyUrl);
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("POST");
+            conn.setInstanceFollowRedirects(false);
+            conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+            conn.setDoOutput(true);
+            conn.setConnectTimeout(18000);
+            conn.setReadTimeout(35000);
+
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(payload.toString().getBytes(StandardCharsets.UTF_8));
+            }
+
+            int code = conn.getResponseCode();
+            String responseBody;
+
+            if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                String redirectUrl = conn.getHeaderField("Location");
+                conn.disconnect();
+                conn = null;
+                if (redirectUrl == null || redirectUrl.isEmpty()) {
+                    return new ApiCallResult(false, code, "", "Máy chủ Proxy chuyển hướng thiếu địa chỉ.");
+                }
+                if (redirectUrl.contains("accounts.google.com")) {
+                    return new ApiCallResult(false, 401, "",
+                            "Máy chủ Proxy chưa bật quyền truy cập 'Bất kỳ ai (Anyone)'. Hãy triển khai lại trên Google Apps Script.");
+                }
+                responseBody = fetchRedirectResponse(redirectUrl, 0);
+            } else {
+                responseBody = readAll(code == 200 ? conn.getInputStream() : conn.getErrorStream());
+                if (code != 200) {
+                    return new ApiCallResult(false, code, "", "Máy chủ Proxy báo lỗi (mã " + code + ").");
+                }
+            }
+
+            if (responseBody == null || responseBody.trim().isEmpty()) {
+                return new ApiCallResult(false, -1, "", "Máy chủ Proxy không trả về dữ liệu.");
+            }
+
+            String trimmed = responseBody.trim();
+            if (trimmed.startsWith("<")) {
+                return new ApiCallResult(false, 403, "",
+                        "Link Proxy trả về trang HTML thay vì JSON. Kiểm tra lại quyền 'Anyone (Bất kỳ ai)' khi triển khai Web App.");
+            }
+
+            JSONObject json = new JSONObject(trimmed);
+            if (!json.optBoolean("ok", false)) {
+                String err = AppStorage.safeString(json, "error", "Máy chủ Proxy không xử lý được yêu cầu.");
+                return new ApiCallResult(false, json.optInt("httpCode", 500), "", err);
+            }
+
+            String text = AppStorage.safeString(json, "text", "");
+            if (text.isEmpty()) {
+                return new ApiCallResult(false, 200, "", "AI trả về nội dung rỗng. Hãy thử lại.");
+            }
+            return new ApiCallResult(true, 200, text, "");
+        } catch (Exception e) {
+            return new ApiCallResult(false, -1, "", "Lỗi kết nối Máy chủ Proxy: " + e.getMessage());
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private static String fetchRedirectResponse(String targetUrl, int depth) throws Exception {
+        if (depth > 4) return "";
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL(targetUrl);
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("GET");
+            conn.setInstanceFollowRedirects(false);
+            conn.setConnectTimeout(18000);
+            conn.setReadTimeout(35000);
+
+            int code = conn.getResponseCode();
+            if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                String next = conn.getHeaderField("Location");
+                conn.disconnect();
+                conn = null;
+                if (next == null || next.isEmpty() || next.contains("accounts.google.com")) {
+                    return "<html>auth_required</html>";
+                }
+                return fetchRedirectResponse(next, depth + 1);
+            }
+            return readAll(code == 200 ? conn.getInputStream() : conn.getErrorStream());
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private static String readAll(InputStream stream) throws Exception {
+        if (stream == null) return "";
+        StringBuilder sb = new StringBuilder();
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = br.readLine()) != null) sb.append(line);
+        }
+        return sb.toString();
+    }
+
+    private static ApiCallResult callDirectGeminiWithFallback(String apiKey, String prompt, String base64Img, boolean forceJson) {
+        ApiCallResult first = callDirectGeminiApi(PRIMARY_MODEL, apiKey, prompt, base64Img, forceJson, true);
+        if (first.ok) return first;
         if (first.httpCode == 400) {
-            ApiCallResult retryPlain = callGeminiApi(PRIMARY_MODEL, apiKey, prompt, base64Img, forceJson, false);
+            ApiCallResult retryPlain = callDirectGeminiApi(PRIMARY_MODEL, apiKey, prompt, base64Img, forceJson, false);
             if (retryPlain.ok) return retryPlain;
         }
-
-        // Nếu model chính bị quá tải (429/503/500), tự chuyển sang model dự phòng tốc độ cao
         if (first.httpCode == 429 || first.httpCode == 503 || first.httpCode == 500 || first.httpCode == 404) {
-            ApiCallResult fallback = callGeminiApi(FALLBACK_MODEL, apiKey, prompt, base64Img, forceJson, false);
+            ApiCallResult fallback = callDirectGeminiApi(FALLBACK_MODEL, apiKey, prompt, base64Img, forceJson, false);
             if (fallback.ok) return fallback;
         }
         return first;
     }
 
-    private static ApiCallResult callGeminiApi(String model, String apiKey, String prompt,
-                                               String base64Img, boolean forceJson, boolean disableThinking) {
+    private static ApiCallResult callDirectGeminiApi(String model, String apiKey, String prompt,
+                                                     String base64Img, boolean forceJson, boolean disableThinking) {
         HttpURLConnection conn = null;
         try {
             JSONObject textPart = new JSONObject().put("text", prompt);
@@ -192,26 +332,19 @@ public class GeminiAgentClient {
             }
 
             int code = conn.getResponseCode();
-            InputStream stream = (code == 200) ? conn.getInputStream() : conn.getErrorStream();
-            StringBuilder sb = new StringBuilder();
-            if (stream != null) {
-                try (BufferedReader br = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
-                    String line;
-                    while ((line = br.readLine()) != null) sb.append(line);
-                }
-            }
+            String body = readAll(code == 200 ? conn.getInputStream() : conn.getErrorStream());
 
             if (code != 200) {
                 String friendly = "Lỗi Gemini API (" + code + ").";
                 if (code == 400 || code == 401 || code == 403) {
-                    friendly = "API Key không hợp lệ hoặc chưa được cấp quyền (mã " + code + "). Hãy kiểm tra lại trong Tab Cài đặt.";
+                    friendly = "API Key không hợp lệ hoặc chưa được cấp quyền (mã " + code + ").";
                 } else if (code == 429) {
-                    friendly = "API miễn phí đang quá tải lượt gọi trong phút (mã 429). Vui lòng đợi 10 giây rồi thử lại.";
+                    friendly = "API miễn phí đang quá tải lượt gọi trong phút (mã 429). Vui lòng thử lại sau 10 giây.";
                 }
                 return new ApiCallResult(false, code, "", friendly);
             }
 
-            JSONObject root = new JSONObject(sb.toString());
+            JSONObject root = new JSONObject(body);
             JSONArray candidates = root.optJSONArray("candidates");
             if (candidates == null || candidates.length() == 0) {
                 return new ApiCallResult(false, 200, "", "AI không trả về nội dung cho ảnh này.");
