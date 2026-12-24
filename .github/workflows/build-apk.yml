@@ -24,10 +24,12 @@ jobs:
           gradle-version: '8.7'
 
       - name: Build Debug APK
+        env:
+          SNAPACT_PROXY_URL: ${{ secrets.SNAPACT_PROXY_URL }}
         run: gradle assembleDebug --no-daemon
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SnapAct-AI-Final-APK
+          name: SnapAct-AI-Proxy-v3-APK
           path: app/build/outputs/apk/debug/app-debug.apk
