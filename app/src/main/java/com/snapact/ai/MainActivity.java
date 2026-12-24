@@ -341,10 +341,11 @@ public class MainActivity extends AppCompatActivity {
         boolean pLoc = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
                 || ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED;
         boolean pCal = ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_CALENDAR) == PackageManager.PERMISSION_GRANTED;
-        boolean hasKey = !prefs.getString("gemini_api_key", "").trim().isEmpty();
-
+        boolean aiReady = GeminiAgentClient.isAiReady(this);
+        String aiLabel = GeminiAgentClient.getConnectionStatusLabel(this);
+        
         tvPermSummary.setText(
-                (hasKey ? "✅" : "⚠️") + " Gemini API Key (" + (hasKey ? "Đã nhập" : "Chưa nhập — vào Tab Cài đặt") + ")\n"
+            (aiReady ? "✅" : "⚠️") + " Máy chủ AI: " + aiLabel + "\n"
                         + (pOverlay ? "✅" : "⚠️") + " Hiển thị trên app khác (Nút tròn màu tím)\n"
                         + (pImg ? "✅" : "⚠️") + " Ảnh & Thư viện (Bắt ảnh chụp màn hình)\n"
                         + (pCam ? "✅" : "⚠️") + " Camera (Quét hóa đơn, món ăn, thiết bị)\n"
